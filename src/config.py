@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import yaml
 from dotenv import load_dotenv
@@ -17,6 +18,34 @@ from loguru import logger
 class ConfigError(Exception):
     """Error en la configuración."""
     pass
+
+
+def validate_api_url_security(base_url: str, allow_insecure: Optional[bool] = None) -> str:
+    url_str = (base_url or "").strip()
+    if not url_str:
+        return url_str
+
+    parsed = urlparse(url_str)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+
+    if scheme == "https":
+        return url_str
+
+    if scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+        return url_str
+
+    if allow_insecure is None:
+        allow_insecure = os.environ.get("ECF_ALLOW_INSECURE_HTTP", "").strip().lower() in ("true", "1", "yes")
+
+    if scheme == "http" and allow_insecure:
+        logger.warning(f"Usando transporte HTTP sin cifrar para API remota ({url_str}) por ECF_ALLOW_INSECURE_HTTP=true")
+        return url_str
+
+    raise ConfigError(
+        f"ECF_API_URL debe usar https:// fuera de desarrollo local (recibido: '{url_str}'). "
+        "Configure HTTPS o defina ECF_ALLOW_INSECURE_HTTP=true solo en entornos de desarrollo."
+    )
 
 
 SAFE_REMOTE_AGENT_KEYS = {
@@ -256,7 +285,9 @@ class Config:
             api_config["environment"] = os.environ.get("ECF_ENVIRONMENT", "DEV")
         if self._is_unresolved_or_empty(api_config.get("api_key")) and os.environ.get("ECF_API_KEY"):
             api_config["api_key"] = os.environ.get("ECF_API_KEY")
-        return self._resolve_env_vars(api_config)
+        resolved = self._resolve_env_vars(api_config)
+        validate_api_url_security(str(resolved.get("base_url", "")))
+        return resolved
 
     @property
     def database(self) -> Dict[str, Any]:

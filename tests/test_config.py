@@ -175,3 +175,25 @@ database:
         assert config.database["username"] == "ecf_reader"
         assert config.database["password"] == "db_pass_999"
 
+    def test_api_url_https_enforcement(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(Config, "_resolve_config_path", lambda self, p=None: None)
+        monkeypatch.setenv("CUSTOMER_RNC", "131222333")
+        monkeypatch.setenv("ECF_API_KEY", "secret_key_abc")
+        monkeypatch.delenv("ECF_ALLOW_INSECURE_HTTP", raising=False)
+
+        monkeypatch.setenv("ECF_API_URL", "http://api.tekservices.do")
+        cfg_remote_http = Config()
+        with pytest.raises(ConfigError):
+            _ = cfg_remote_http.api
+
+        monkeypatch.setenv("ECF_API_URL", "http://localhost:3030")
+        cfg_local = Config()
+        assert cfg_local.api["base_url"] == "http://localhost:3030"
+
+        monkeypatch.setenv("ECF_API_URL", "http://api.tekservices.do")
+        monkeypatch.setenv("ECF_ALLOW_INSECURE_HTTP", "true")
+        cfg_override = Config()
+        assert cfg_override.api["base_url"] == "http://api.tekservices.do"
+
+
