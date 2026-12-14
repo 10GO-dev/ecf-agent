@@ -310,3 +310,95 @@ def test_command_executor_fetch_logs(tmp_path, monkeypatch):
     assert "modified_at" in res
 
 
+def test_remote_config_clamping_enforces_safe_bounds(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        """
+agent:
+  customer_rnc: "101010101"
+api:
+  base_url: "https://api.tekservices.com.do"
+  api_key: "secret"
+database:
+  driver: "sqlite"
+  database: ":memory:"
+""",
+        encoding="utf-8",
+    )
+    config = Config(str(cfg_file))
+
+    resources = {
+        "config": {
+            "content": json.dumps({
+                "agent": {
+                    "polling_interval_seconds": 1,
+                    "status_sync_interval_seconds": 5,
+                    "batch_size": 50000,
+                    "retry_interval_seconds": 999999,
+                    "max_retries": 0,
+                },
+                "api": {"timeout_seconds": 1000},
+                "logging": {"retention_days": 0, "backup_count": 500},
+            })
+        }
+    }
+
+    changed = config.apply_remote_resources(resources, version="v4.0", save_cache=False)
+    assert changed is True
+    assert config.get("agent.polling_interval_seconds") == 10
+    assert config.get("agent.status_sync_interval_seconds") == 30
+    assert config.get("agent.batch_size") == 100
+    assert config.get("agent.retry_interval_seconds") == 86400
+    assert config.get("agent.max_retries") == 1
+    assert config.get("api.timeout_seconds") == 300
+    assert config.get("logging.retention_days") == 1
+    assert config.get("logging.backup_count") == 50
+
+
+def test_reload_config_reschedules_jobs(tmp_path):
+    from src.main import ECFAgent
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"""
+agent:
+  customer_rnc: "101010101"
+  polling_interval_seconds: 30
+api:
+  base_url: "https://api.tekservices.com.do"
+  api_key: "secret"
+database:
+  driver: "sqlite"
+  database: "{str(tmp_path / 'erp.db').replace(chr(92), '/')}"
+queue:
+  db_path: "{str(tmp_path / 'queue.db').replace(chr(92), '/')}"
+""",
+        encoding="utf-8",
+    )
+    cfg = Config(str(cfg_file))
+    agent = ECFAgent(cfg)
+    agent.job_manager.add_polling_job(lambda: None, 30)
+    agent.job_manager.add_retry_job(lambda: None, 300)
+    agent.job_manager.add_job(lambda: None, 300, name="sync_statuses")
+
+    agent.api_client.fetch_remote_config = MagicMock(
+        return_value=(
+            200,
+            {
+                "version": "v5.0",
+                "resources": {
+                    "config": {
+                        "content": "agent:\n  polling_interval_seconds: 60\n  retry_interval_seconds: 120\n  status_sync_interval_seconds: 180\n"
+                    }
+                },
+            },
+            "v5.0",
+        )
+    )
+
+    assert agent.reload_config() is True
+    assert agent.job_manager.scheduler.get_job("poll_invoices").trigger.interval.total_seconds() == 60
+    assert agent.job_manager.scheduler.get_job("retry_invoices").trigger.interval.total_seconds() == 120
+    assert agent.job_manager.scheduler.get_job("sync_statuses").trigger.interval.total_seconds() == 180
+
+
+

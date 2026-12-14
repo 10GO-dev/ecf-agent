@@ -57,6 +57,47 @@ SAFE_REMOTE_AGENT_KEYS = {
     "auto_update",
 }
 
+REMOTE_AGENT_KEY_BOUNDS = {
+    "polling_interval_seconds": (10, 3600),
+    "status_sync_interval_seconds": (30, 86400),
+    "batch_size": (1, 100),
+    "retry_interval_seconds": (30, 86400),
+    "max_retries": (1, 50),
+}
+
+REMOTE_API_KEY_BOUNDS = {
+    "timeout_seconds": (5, 300),
+}
+
+REMOTE_LOGGING_KEY_BOUNDS = {
+    "retention_days": (1, 365),
+    "max_size_mb": (1, 500),
+    "backup_count": (1, 50),
+}
+
+
+def clamp_numeric_value(key: str, value: Any, min_val: int, max_val: int) -> Optional[int]:
+    if isinstance(value, bool):
+        logger.warning(f"Valor booleano inválido para '{key}' en configuración remota; se ignora.")
+        return None
+    try:
+        numeric = int(float(value))
+    except (TypeError, ValueError):
+        logger.warning(f"Valor no numérico '{value}' para '{key}' en configuración remota; se ignora.")
+        return None
+    clamped = max(min_val, min(max_val, numeric))
+    if clamped != numeric:
+        logger.warning(f"Valor remoto '{key}={numeric}' fuera de rango [{min_val}, {max_val}]; ajustado a {clamped}.")
+    return clamped
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "si")
+    return bool(value)
+
 SAFE_REMOTE_API_KEYS = {
     "compression",
     "timeout_seconds",
@@ -315,19 +356,42 @@ class Config:
                         self._config.setdefault("agent", {})
                         for k, v in remote_cfg["agent"].items():
                             if k in SAFE_REMOTE_AGENT_KEYS:
-                                self._config["agent"][k] = v
+                                if k in REMOTE_AGENT_KEY_BOUNDS:
+                                    min_v, max_v = REMOTE_AGENT_KEY_BOUNDS[k]
+                                    clamped = clamp_numeric_value(f"agent.{k}", v, min_v, max_v)
+                                    if clamped is None:
+                                        continue
+                                    self._config["agent"][k] = clamped
+                                elif k == "auto_update":
+                                    self._config["agent"][k] = _coerce_bool(v)
+                                else:
+                                    self._config["agent"][k] = v
                                 changed = True
                     if isinstance(remote_cfg.get("api"), dict):
                         self._config.setdefault("api", {})
                         for k, v in remote_cfg["api"].items():
                             if k in SAFE_REMOTE_API_KEYS:
-                                self._config["api"][k] = v
+                                if k in REMOTE_API_KEY_BOUNDS:
+                                    min_v, max_v = REMOTE_API_KEY_BOUNDS[k]
+                                    clamped = clamp_numeric_value(f"api.{k}", v, min_v, max_v)
+                                    if clamped is None:
+                                        continue
+                                    self._config["api"][k] = clamped
+                                else:
+                                    self._config["api"][k] = v
                                 changed = True
                     if isinstance(remote_cfg.get("logging"), dict):
                         self._config.setdefault("logging", {})
                         for k, v in remote_cfg["logging"].items():
                             if k in SAFE_REMOTE_LOGGING_KEYS:
-                                self._config["logging"][k] = v
+                                if k in REMOTE_LOGGING_KEY_BOUNDS:
+                                    min_v, max_v = REMOTE_LOGGING_KEY_BOUNDS[k]
+                                    clamped = clamp_numeric_value(f"logging.{k}", v, min_v, max_v)
+                                    if clamped is None:
+                                        continue
+                                    self._config["logging"][k] = clamped
+                                else:
+                                    self._config["logging"][k] = v
                                 changed = True
             except Exception as e:
                 logger.warning(f"Error parseando sección config remota: {e}")

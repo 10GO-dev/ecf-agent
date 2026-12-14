@@ -147,6 +147,16 @@ class ECFAgent:
         self.batch_size = config.get("agent.batch_size", 50)
         self.max_retries = config.get("agent.max_retries", 5)
         self.compression_method = config.get("api.compression", "zstd")
+        try:
+            self.retry_pace_seconds = max(0.0, min(30.0, float(config.get("agent.retry_pace_seconds", 0.5))))
+        except (TypeError, ValueError):
+            self.retry_pace_seconds = 0.5
+        try:
+            self.retry_circuit_breaker_threshold = max(
+                1, min(20, int(config.get("agent.retry_circuit_breaker_threshold", 3)))
+            )
+        except (TypeError, ValueError):
+            self.retry_circuit_breaker_threshold = 3
 
         # Validacion de errores no reintentables
         default_validation_codes = {
@@ -649,25 +659,25 @@ class ECFAgent:
             logger.error(f"Error en sincronización de estados (Fallback): {e}")
 
     def retry_invoices(self):
-        """
-        Trabajo de reintentos: reenvía facturas fallidas.
-        """
         logger.debug("Verificando cola de reintentos...")
-        
+
         pending = self.retry_queue.get_pending(
             max_retries=self.max_retries,
             limit=self.batch_size,
         )
-        
+
         if not pending:
             return
-        
+
         logger.info(f"Reintentando {len(pending)} facturas")
-        
+        pace_seconds = max(0.0, float(getattr(self, "retry_pace_seconds", 0.5)))
+        breaker_threshold = max(1, int(getattr(self, "retry_circuit_breaker_threshold", 3)))
+        consecutive_failures = 0
+
         try:
             with self.db_lock:
                 with self.db_connector:
-                    for item in pending:
+                    for idx, item in enumerate(pending):
                         try:
                             self.api_client.send_single(
                                 item["customer_rnc"],
@@ -676,6 +686,7 @@ class ECFAgent:
                                 compression_method=self.compression_method,
                             )
 
+                            consecutive_failures = 0
                             self.db_connector.mark_as_processed(item["invoice_id"])
                             self.retry_queue.remove(item["invoice_id"])
                             logger.info(
@@ -700,48 +711,70 @@ class ECFAgent:
                                 )
                                 continue
 
-                            self.retry_queue.update_attempt(item["invoice_id"], str(e))
-                            new_attempts = item["attempts"] + 1
+                            new_attempts = self.retry_queue.update_attempt(
+                                item["invoice_id"], str(e), max_retries=self.max_retries
+                            )
+                            if not isinstance(new_attempts, int) or new_attempts <= 0:
+                                new_attempts = item["attempts"] + 1
+                            consecutive_failures += 1
                             logger.warning(
                                 f"Reintento fallido para {item.get('ecf_number', item['invoice_id'])} "
                                 f"(intento {new_attempts}): {e}"
                             )
                             if new_attempts >= self.max_retries:
                                 logger.error(
-                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Marcando como fallida en ERP."
+                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Movida a dead_letter y marcada como fallida en ERP."
                                 )
                                 self.db_connector.mark_as_failed(
                                     item.get("ecf_number") or item["invoice_id"],
                                     str(e),
                                     item["invoice_id"],
                                 )
-                                self.retry_queue.remove(item["invoice_id"])
+                                self.retry_queue.mark_dead_letter(item["invoice_id"], str(e))
+
+                            if consecutive_failures >= breaker_threshold:
+                                logger.warning(
+                                    f"Circuit breaker activado tras {consecutive_failures} fallos consecutivos; pausando ciclo de reintentos."
+                                )
+                                break
 
                         except Exception as e:
-                            self.retry_queue.update_attempt(item["invoice_id"], str(e))
-                            new_attempts = item["attempts"] + 1
+                            new_attempts = self.retry_queue.update_attempt(
+                                item["invoice_id"], str(e), max_retries=self.max_retries
+                            )
+                            if not isinstance(new_attempts, int) or new_attempts <= 0:
+                                new_attempts = item["attempts"] + 1
+                            consecutive_failures += 1
                             logger.warning(
                                 f"Reintento fallido para {item.get('ecf_number', item['invoice_id'])} "
                                 f"(intento {new_attempts}): {e}"
                             )
                             if new_attempts >= self.max_retries:
                                 logger.error(
-                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Marcando como fallida en ERP."
+                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Movida a dead_letter y marcada como fallida en ERP."
                                 )
                                 self.db_connector.mark_as_failed(
                                     item.get("ecf_number") or item["invoice_id"],
                                     str(e),
                                     item["invoice_id"],
                                 )
-                                self.retry_queue.remove(item["invoice_id"])
+                                self.retry_queue.mark_dead_letter(item["invoice_id"], str(e))
+
+                            if consecutive_failures >= breaker_threshold:
+                                logger.warning(
+                                    f"Circuit breaker activado tras {consecutive_failures} fallos consecutivos; pausando ciclo de reintentos."
+                                )
+                                break
+
+                        if pace_seconds > 0 and idx < len(pending) - 1:
+                            time.sleep(pace_seconds)
         except Exception as e:
             logger.error(f"Error general en hilo de reintentos: {e}")
 
     def cleanup(self):
-        """Trabajo de limpieza: elimina facturas muy antiguas de la cola."""
-        cleaned = self.retry_queue.cleanup_old(max_age_days=7)
-        if cleaned > 0:
-            logger.info(f"Limpiadas {cleaned} facturas antiguas")
+        archived = self.retry_queue.archive_stale_to_dead_letter(max_age_days=7)
+        if archived > 0:
+            logger.error(f"ALERTA: {archived} factura(s) antigua(s) movida(s) a dead_letter para revisión manual.")
 
     def start(self):
         """Inicia el agente en modo servicio continuo."""
@@ -764,7 +797,7 @@ class ECFAgent:
         
         self.job_manager.add_polling_job(self.poll_invoices, polling_interval)
         self.job_manager.add_retry_job(self.retry_invoices, retry_interval)
-        self.job_manager.add_job(self.sync_statuses, interval_seconds=status_sync_interval)
+        self.job_manager.add_job(self.sync_statuses, interval_seconds=status_sync_interval, name="sync_statuses")
         self.job_manager.add_cleanup_job(self.cleanup, interval_hours=24)
         
         # Configurar heartbeat remoto
@@ -842,7 +875,7 @@ class ECFAgent:
         self.total_field = self.config.get("database.total_field", self.total_field)
 
         if hasattr(self, "updater") and self.updater:
-            self.updater.auto_update = bool(self.config.get("agent.auto_update", self.updater.auto_update))
+            self.updater.enabled = bool(self.config.get("agent.auto_update", getattr(self.updater, "enabled", False)))
 
         if hasattr(self, "db_connector") and self.db_connector:
             self.db_connector.config = self.config.database
@@ -854,6 +887,27 @@ class ECFAgent:
             non_convertible = [non_convertible]
         if isinstance(non_convertible, list):
             self.xml_non_convertible_fields = {str(f).strip() for f in non_convertible if str(f).strip()}
+
+        new_timeout = self.config.get("api.timeout_seconds")
+        if new_timeout is not None and hasattr(self, "api_client") and self.api_client:
+            try:
+                parsed_timeout = int(new_timeout)
+                if getattr(self.api_client, "timeout", None) != parsed_timeout:
+                    self.api_client.timeout = parsed_timeout
+                    self.api_client.close()
+            except (TypeError, ValueError):
+                pass
+
+        if hasattr(self, "job_manager") and self.job_manager:
+            polling_interval = self.config.get("agent.polling_interval_seconds")
+            retry_interval = self.config.get("agent.retry_interval_seconds")
+            status_sync_interval = self.config.get("agent.status_sync_interval_seconds")
+            if polling_interval is not None:
+                self.job_manager.reschedule_interval("poll_invoices", int(polling_interval))
+            if retry_interval is not None:
+                self.job_manager.reschedule_interval("retry_invoices", int(retry_interval))
+            if status_sync_interval is not None:
+                self.job_manager.reschedule_interval("sync_statuses", int(status_sync_interval))
 
     def run_once(self, debug: bool = False, dry_run: bool = False):
         """Ejecuta un solo ciclo de polling (para testing/debug)."""

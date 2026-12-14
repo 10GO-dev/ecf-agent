@@ -3,6 +3,7 @@ Cliente HTTP para envío de comprobantes a la API de TekServices.
 Soporta compresión gzip y zstd (default) con base64.
 """
 
+import hashlib
 import json
 import os
 from typing import Any, Dict, List, Optional
@@ -20,6 +21,24 @@ class APIError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.response = response
+
+
+def build_invoice_idempotency_key(customer_rnc: str, environment: str, ecf_number: str) -> str:
+    rnc = str(customer_rnc or "").strip()
+    env = str(environment or "DEV").strip().upper()
+    ecf = str(ecf_number or "").strip().upper()
+    return f"{rnc}:{env}:{ecf}"[:128]
+
+
+def build_batch_idempotency_key(customer_rnc: str, environment: str, ecf_numbers: List[str]) -> str:
+    normalized = sorted({str(e or "").strip().upper() for e in ecf_numbers if str(e or "").strip()})
+    if len(normalized) == 1:
+        return build_invoice_idempotency_key(customer_rnc, environment, normalized[0])
+    rnc = str(customer_rnc or "").strip()
+    env = str(environment or "DEV").strip().upper()
+    raw = f"{rnc}:{env}:{','.join(normalized)}".encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()[:32]
+    return f"batch:{digest}"
 
 
 class ECFApiClient:
@@ -105,27 +124,40 @@ class ECFApiClient:
             "invoices": [],
         }
         
+        ecf_numbers: List[str] = []
         for invoice in invoices:
             invoice_data = invoice.get("invoice_data", {})
-            
+            ecf_str = str(invoice.get("ecf", ""))
+            ecf_numbers.append(ecf_str)
+            item_key = str(
+                invoice.get("idempotency_key")
+                or invoice.get("idempotencyKey")
+                or build_invoice_idempotency_key(customer_rnc, self.environment, ecf_str)
+            )[:128]
+
             invoice_payload = {
                 "rnc_buyer": str(invoice.get("rnc_buyer", "")),
-                "ecf": str(invoice.get("ecf", "")),
+                "ecf": ecf_str,
                 "total_amount": str(invoice.get("total_amount", "0.00")),
                 "compression": effective_method,
+                "idempotency_key": item_key,
             }
-            
-            # Comprimir usando el método especificado
+
             invoice_payload["invoice_data"] = compress_data(invoice_data, method=effective_method)
-            
+
             payload["invoices"].append(invoice_payload)
-        
+
+        batch_idempotency_key = build_batch_idempotency_key(customer_rnc, self.environment, ecf_numbers)
         logger.info(f"Enviando {len(invoices)} facturas para RNC {customer_rnc} (compresión: {effective_method})")
         logger.debug(f"URL: {self.base_url}{self.endpoint}")
-        
+
         try:
             client = self._get_client()
-            response = client.post(self.endpoint, json=payload)
+            response = client.post(
+                self.endpoint,
+                json=payload,
+                headers={"Idempotency-Key": batch_idempotency_key},
+            )
             
             # Parsear respuesta
             try:

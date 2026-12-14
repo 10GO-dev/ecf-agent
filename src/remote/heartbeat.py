@@ -41,12 +41,16 @@ class HeartbeatManager:
     def pulse(self):
         try:
             queue_size = 0
+            dead_letter_count = 0
             if hasattr(self.agent, "retry_queue") and self.agent.retry_queue:
                 try:
                     if hasattr(self.agent.retry_queue, "count"):
                         queue_size = self.agent.retry_queue.count()
-                    elif hasattr(self.agent.retry_queue, "get_stats"):
-                        queue_size = self.agent.retry_queue.get_stats().get("total_pending", 0)
+                    if hasattr(self.agent.retry_queue, "get_stats"):
+                        stats = self.agent.retry_queue.get_stats()
+                        if not queue_size:
+                            queue_size = stats.get("total_pending", 0)
+                        dead_letter_count = int(stats.get("total_dead_letter", 0) or 0)
                 except Exception:
                     queue_size = 0
 
@@ -69,6 +73,7 @@ class HeartbeatManager:
                     "uptime_seconds": int(time.time() - self.start_time),
                     "memory_mb": 0,
                     "last_poll_count": getattr(self.agent, "last_poll_count", 0),
+                    "dead_letter_count": dead_letter_count,
                 },
             }
 

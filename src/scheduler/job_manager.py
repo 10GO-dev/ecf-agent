@@ -144,6 +144,20 @@ class JobManager:
             self.scheduler.shutdown(wait=wait)
             logger.info("Scheduler detenido")
 
+    def reschedule_interval(self, name: str, interval_seconds: int) -> bool:
+        job_id = self._jobs.get(name)
+        if not job_id:
+            return False
+        job = self.scheduler.get_job(job_id)
+        if not job:
+            return False
+        self.scheduler.reschedule_job(
+            job_id,
+            trigger=IntervalTrigger(seconds=int(interval_seconds)),
+        )
+        logger.info(f"Job '{name}' reprogramado: cada {interval_seconds}s")
+        return True
+
     def pause_job(self, name: str):
         """Pausa un trabajo específico."""
         if name in self._jobs:
