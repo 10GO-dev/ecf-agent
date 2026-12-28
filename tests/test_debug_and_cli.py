@@ -97,7 +97,7 @@ database:
     agent.db_connector = MagicMock()
     agent.db_connector.__enter__.return_value = agent.db_connector
     agent.api_client = MagicMock()
-    agent.api_client.send_batch.return_value = {"results": []}
+    agent.api_client.send_batch.return_value = {"results": [{"ecf": "E310000000001", "status": "success"}]}
 
     agent._extract_and_prepare_batch = MagicMock(return_value=(
         [{

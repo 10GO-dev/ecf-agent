@@ -11,7 +11,9 @@ from typing import Any, Dict, List, Optional
 import httpx
 from loguru import logger
 
+from .. import __version__
 from .compressor import compress_data
+from .outcomes import invoice_items
 
 
 class APIError(Exception):
@@ -79,6 +81,8 @@ class ECFApiClient:
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                     "User-Agent": "ECF-Agent/1.0",
+                    # El backend la usa para saber que este agente entiende la respuesta por factura
+                    "X-Agent-Version": __version__,
                     "x-api-key": self.api_key,
                     "x-environment": self.environment,
                 },
@@ -109,10 +113,10 @@ class ECFApiClient:
             compression_method: Método de compresión ("gzip", "zstd", "none")
         
         Returns:
-            Respuesta de la API
+            Respuesta de la API. Puede traer facturas rechazadas o con error: cada una se trata por separado
         
         Raises:
-            APIError: Si hay error en el envío
+            APIError: Si no hay conexión o la respuesta no dice nada de ninguna factura
         """
         # Determinar método efectivo
         effective_method = compression_method if compress else "none"
@@ -165,101 +169,18 @@ class ECFApiClient:
             except json.JSONDecodeError:
                 response_data = {"raw": response.text}
             
-            # Interceptar y asimilar DUPLICATE_INVOICE como éxito
-            if isinstance(response_data, dict):
-                errors = response_data.get("errors", [])
-                if isinstance(errors, list) and errors:
-                    for i in range(len(errors) - 1, -1, -1):
-                        err = errors[i]
-                        if isinstance(err, dict) and err.get("error") == "DUPLICATE_INVOICE":
-                            ecf = err.get("ecf")
-                            logger.info(f"Interceptado DUPLICATE_INVOICE para {ecf}. Asimilando como éxito.")
-                            if "results" not in response_data:
-                                response_data["results"] = []
-                            response_data["results"].append({
-                                "ecf": ecf,
-                                "status": "success",
-                                "dgii_status": "pending" 
-                            })
-                            errors.pop(i)
-                            
-                            if isinstance(response_data.get("invoices_failed"), int):
-                                response_data["invoices_failed"] = max(0, response_data["invoices_failed"] - 1)
-                            if isinstance(response_data.get("invoices_processed"), int):
-                                response_data["invoices_processed"] += 1
-                                
-                    if not errors and response.status_code == 422:
-                        response.status_code = 200
-                        response_data.pop("error", None)
-                        response_data.pop("message", None)
-
-            # Verificar condiciones de error incluso si HTTP 200
-            is_error = False
-            error_reason = None
-
-            def extract_error_detail(data: Any) -> Optional[str]:
-                if isinstance(data, dict):
-                    try:
-                        return json.dumps(data, indent=2, ensure_ascii=False)
-                    except Exception:
-                        pass
-                return str(data) if data is not None else None
-
-            if response.status_code != 200:
-                is_error = True
-                error_detail = extract_error_detail(response_data)
-                error_reason = f"HTTP {response.status_code}"
-                if error_detail:
-                    error_reason = f"{error_reason} - {error_detail}"
-            else:
-                if isinstance(response_data, dict):
-                    sc = response_data.get("statusCode") or response_data.get("status")
-                    if isinstance(sc, int) and sc != 200:
-                        is_error = True
-                        error_reason = f"statusCode in body: {sc}"
-
-                    invoices_failed = response_data.get("invoices_failed")
-                    if isinstance(invoices_failed, int) and invoices_failed > 0:
-                        is_error = True
-                        error_reason = f"invoices_failed={invoices_failed}"
-
-                    if response_data.get("error") or response_data.get("errors"):
-                        is_error = True
-                        if not error_reason:
-                            error_reason = "error field in response body"
-
-                    message = response_data.get("message")
-                    if isinstance(message, str) and "error" in message.lower():
-                        is_error = True
-                        if not error_reason:
-                            error_reason = "message indicates error"
-
-                    results = response_data.get("results") or response_data.get("invoices") or response_data.get("invoice_results")
-                    if isinstance(results, list):
-                        for r in results:
-                            if isinstance(r, dict):
-                                status = r.get("status")
-                                if isinstance(status, str) and status.lower() not in ("ok", "success", "processed", "200", "retry_pending"):
-                                    is_error = True
-                                    error_reason = f"item status: {status}"
-                                    break
-                                if r.get("error") or r.get("errors"):
-                                    is_error = True
-                                    error_reason = "item error"
-                                    break
-
-            if is_error:
-                error_detail = extract_error_detail(response_data) or str(response_data)
-                logger.error(f"API returned error-like response (HTTP {response.status_code}):\n{error_detail} (reason: {error_reason})")
+            if not invoice_items(response_data):
+                error_detail = json.dumps(response_data, indent=2, ensure_ascii=False)
+                logger.error(f"La API no devolvió resultados por factura (HTTP {response.status_code}):\n{error_detail}")
                 raise APIError(
                     f"Error {response.status_code}:\n{error_detail}",
                     status_code=response.status_code,
                     response=response_data,
                 )
 
-            logger.info(f"Batch enviado exitosamente")
+            logger.info(f"Batch respondido por la API (HTTP {response.status_code})")
             return response_data
-                
+
         except httpx.TimeoutException:
             logger.error(f"Timeout al enviar batch ({self.timeout}s)")
             raise APIError(f"Timeout después de {self.timeout} segundos")

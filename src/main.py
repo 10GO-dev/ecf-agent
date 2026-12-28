@@ -23,6 +23,7 @@ from .database import create_connector
 from .queue import RetryQueue
 from .scheduler import JobManager
 from .sender import ECFApiClient, APIError
+from .sender.outcomes import InvoiceOutcome, OutcomeKind, classify_response, dgii_reason
 from .updater import AutoUpdater
 from .remote.heartbeat import HeartbeatManager
 
@@ -245,54 +246,81 @@ class ECFAgent:
 
         return False
 
-    def _handle_validation_errors(
+    def _mark_failed_in_erp(self, ecf: str, reason: str, invoice_id: Any) -> None:
+        """Marca la factura como fallida en el ERP para que no se vuelva a enviar hasta corregirla."""
+        if not self.db_connector.mark_as_failed(ecf, reason, invoice_id):
+            self.db_connector.update_invoice_status(ecf, self.validation_error_status, error_message=reason)
+        logger.warning(f"Factura {ecf} marcada como fallida, no se reintenta: {reason}")
+
+    def _save_dgii_status(self, ecf: str, status: Any, track_id: Any, reason: str, invoice_id: Any) -> None:
+        """Guarda en el ERP el estado de DGII, según `database.status_mapping`."""
+        mapping = self.config.get("database.status_mapping", {}) or {}
+        status_key = str(status).lower()
+        if status_key not in mapping:
+            if status_key == "error" and reason:
+                self.db_connector.mark_as_failed(ecf, reason, invoice_id)
+            elif status_key == "rejected":
+                logger.warning(f"e-CF {ecf} rechazado por DGII, pero 'status_mapping' no incluye 'rejected': {reason}")
+            else:
+                logger.info(f"Estado no-DGII '{status}' para {ecf}; se omite actualizar procesadadgii")
+            return
+        if status_key == "conditional_accepted" and reason:
+            logger.warning(f"e-CF {ecf} aceptado condicional. Mensajes DGII: {reason}")
+        self.db_connector.update_invoice_status(ecf, str(mapping.get(status_key)), track_id, reason)
+
+    def _save_outcome(self, ecf: str, invoice_id: Any, outcome: InvoiceOutcome) -> None:
+        """Escribe en el ERP el resultado de una factura que no hay que reintentar."""
+        if outcome.kind is OutcomeKind.FAILED:
+            self._mark_failed_in_erp(ecf, outcome.reason, invoice_id)
+            return
+        self.db_connector.mark_as_processed(invoice_id)
+        if outcome.kind is OutcomeKind.REJECTED:
+            logger.warning(f"e-CF {ecf} rechazado por DGII, no se reintenta: {outcome.reason}")
+        if outcome.dgii_status:
+            self._save_dgii_status(ecf, outcome.dgii_status, outcome.track_id, outcome.reason, invoice_id)
+
+    def _queue_for_retry(self, invoice: Dict[str, Any], invoice_id: Any, reason: str) -> None:
+        self.retry_queue.add(
+            invoice_id=str(invoice_id),
+            customer_rnc=self.customer_rnc,
+            payload=invoice,
+            ecf_type=invoice.get("ecf_type"),
+            ecf_number=invoice.get("ecf"),
+            error_message=reason,
+        )
+
+    def _apply_batch_response(
         self,
-        errors_list: Any,
-        ecf_to_id: Dict[str, str],
-        remove_from_retry: bool = False,
-    ) -> set:
-        validation_ecfs = set()
-
-        if not isinstance(errors_list, list):
-            return validation_ecfs
-
-        for err in errors_list:
-            if not isinstance(err, dict):
-                continue
-
-            ecf = err.get("ecf")
-            if not ecf:
-                continue
-
-            if not self._is_validation_error(err):
-                continue
-
-            validation_ecfs.add(ecf)
-            invoice_id = ecf_to_id.get(ecf)
-            error_message = err.get("message") or err.get("error") or "Validation error"
-
-            updated = self.db_connector.mark_as_failed(
-                ecf,
-                error_message,
-                invoice_id,
+        response: Dict[str, Any],
+        invoices: List[Dict[str, Any]],
+        invoice_ids: List[Any],
+        queue_retries: bool = True,
+    ) -> None:
+        """Trata cada factura del lote por separado: el fallo de una no afecta a las demás."""
+        outcomes = classify_response(response, self._is_validation_error)
+        counts = {kind: 0 for kind in OutcomeKind}
+        for invoice, invoice_id in zip(invoices, invoice_ids):
+            ecf = str(invoice.get("ecf"))
+            outcome = outcomes.get(ecf) or InvoiceOutcome(
+                OutcomeKind.RETRY, "El backend no devolvió el resultado de esta factura"
             )
-            if not updated:
-                self.db_connector.update_invoice_status(
-                    ecf,
-                    self.validation_error_status,
-                    error_message=error_message,
-                )
+            try:
+                if outcome.kind is not OutcomeKind.RETRY:
+                    self._save_outcome(ecf, invoice_id, outcome)
+                elif queue_retries:
+                    self._queue_for_retry(invoice, invoice_id, outcome.reason)
+                else:
+                    logger.warning(f"Factura {ecf} no procesada: {outcome.reason}")
+            except Exception as e:
+                logger.error(f"Error guardando el resultado de la factura {ecf}: {e}")
+                if queue_retries:
+                    self._queue_for_retry(invoice, invoice_id, str(e))
+            counts[outcome.kind] += 1
 
-            if invoice_id:
-                self.retry_queue.remove(invoice_id)
-
-        if validation_ecfs:
-            logger.warning(
-                f"{len(validation_ecfs)} facturas con error de validacion. "
-                f"Marcadas con estado {self.validation_error_status} para no reintentar."
-            )
-
-        return validation_ecfs
+        logger.info(
+            f"Resultado del lote: {counts[OutcomeKind.SENT]} enviadas, {counts[OutcomeKind.REJECTED]} rechazadas, "
+            f"{counts[OutcomeKind.FAILED]} fallidas, {counts[OutcomeKind.RETRY]} por reintentar"
+        )
 
     def _extract_and_prepare_batch(
         self, batch_size: int, filter_retry: bool = True
@@ -473,7 +501,7 @@ class ECFAgent:
         try:
             with self.db_lock:
                 with self.db_connector:
-                    invoices_to_send, invoice_ids, ecf_to_id = self._extract_and_prepare_batch(
+                    invoices_to_send, invoice_ids, _ = self._extract_and_prepare_batch(
                         self.batch_size, filter_retry=True
                     )
 
@@ -490,109 +518,14 @@ class ECFAgent:
                             compression_method=self.compression_method,
                         )
 
-                        for invoice_id in invoice_ids:
-                            self.db_connector.mark_as_processed(invoice_id)
-
-                        logger.info(f"Batch enviado exitosamente: {len(invoices_to_send)} facturas")
-
-                        results = response.get("results", [])
-                        if results:
-                            logger.info(f"Procesando {len(results)} estados recibidos sincrónicamente")
-                            for res in results:
-                                ecf = res.get("ecf")
-                                if ecf not in ecf_to_id:
-                                    continue
-                                status = res.get("dgii_status") or res.get("status")
-                                track_id = res.get("dgii_track_id", "")
-                                error_msg = res.get("dgii_error", "")
-
-                                if ecf and status:
-                                    mapping = self.config.get("database.status_mapping", {})
-                                    status_key = str(status).lower()
-                                    if status_key not in mapping:
-                                        if status_key == "error" and error_msg:
-                                            invoice_id = ecf_to_id.get(ecf)
-                                            self.db_connector.mark_as_failed(ecf, error_msg, invoice_id)
-                                        else:
-                                            logger.info(
-                                                f"Estado no-DGII '{status}' para {ecf}; se omite actualizar procesadadgii"
-                                            )
-                                        continue
-                                    local_status = str(mapping.get(status_key))
-                                    if status_key == "conditional_accepted" and error_msg:
-                                        logger.warning(f"e-CF {ecf} aceptado condicional. Mensajes DGII: {error_msg}")
-                                    self.db_connector.update_invoice_status(ecf, local_status, track_id, error_msg)
-
-                    except APIError as e:
-                        logger.error(f"Error de API enviando batch: {e}")
-
-                        response_data = getattr(e, "response", {}) or {}
-                        errors_list = (
-                            response_data.get("errors", []) if isinstance(response_data, dict) else []
-                        )
-                        validation_ecfs = self._handle_validation_errors(errors_list, ecf_to_id)
-
-                        failed_ecfs = {err.get("ecf") for err in errors_list if isinstance(err, dict) and "ecf" in err}
-                        results_list = (
-                            response_data.get("results", []) or response_data.get("invoices", [])
-                        ) if isinstance(response_data, dict) else []
-                        success_ecfs = {
-                            res.get("ecf")
-                            for res in results_list
-                            if isinstance(res, dict) and str(res.get("status", "")).lower() in ("ok", "success", "processed", "200", "retry_pending")
-                        }
-
-                        if validation_ecfs:
-                            failed_ecfs = {ecf for ecf in failed_ecfs if ecf not in validation_ecfs}
-
-                        if not failed_ecfs and not success_ecfs and not validation_ecfs:
-                            for i, invoice in enumerate(invoices_to_send):
-                                self.retry_queue.add(
-                                    invoice_id=str(invoice_ids[i]),
-                                    customer_rnc=self.customer_rnc,
-                                    payload=invoice,
-                                    ecf_type=invoice.get("ecf_type"),
-                                    ecf_number=invoice.get("ecf"),
-                                    error_message=str(e),
-                                )
-                            logger.info(f"{len(invoices_to_send)} facturas agregadas a cola de reintentos por fallo general")
-                        else:
-                            added_to_retry = 0
-                            for i, invoice in enumerate(invoices_to_send):
-                                ecf_num = invoice.get("ecf")
-                                invoice_id = str(invoice_ids[i])
-
-                                if ecf_num in validation_ecfs:
-                                    continue
-
-                                if ecf_num in failed_ecfs or (ecf_num not in success_ecfs):
-                                    self.retry_queue.add(
-                                        invoice_id=invoice_id,
-                                        customer_rnc=self.customer_rnc,
-                                        payload=invoice,
-                                        ecf_type=invoice.get("ecf_type"),
-                                        ecf_number=ecf_num,
-                                        error_message="Fallo parcial en batch",
-                                    )
-                                    added_to_retry += 1
-                                else:
-                                    self.db_connector.mark_as_processed(invoice_id)
-                            if added_to_retry > 0:
-                                logger.info(f"{added_to_retry} facturas enviadas a cola de reintentos por fallo parcial")
-
                     except Exception as e:
-                        logger.error(f"Error genérico enviando batch o actualizando estados: {e}")
+                        logger.error(f"Error enviando batch: {e}")
+                        for invoice, invoice_id in zip(invoices_to_send, invoice_ids):
+                            self._queue_for_retry(invoice, invoice_id, str(e))
+                        logger.info(f"{len(invoices_to_send)} facturas agregadas a cola de reintentos por fallo general")
+                        return
 
-                        for i, invoice in enumerate(invoices_to_send):
-                            self.retry_queue.add(
-                                invoice_id=str(invoice_ids[i]),
-                                customer_rnc=self.customer_rnc,
-                                payload=invoice,
-                                ecf_type=invoice.get("ecf_type"),
-                                ecf_number=invoice.get("ecf"),
-                                error_message=str(e),
-                            )
-                        logger.info(f"{len(invoices_to_send)} facturas agregadas a cola de reintentos")
+                    self._apply_batch_response(response, invoices_to_send, invoice_ids)
 
         except Exception as e:
             logger.error(f"Error en polling: {e}")
@@ -635,26 +568,11 @@ class ECFAgent:
                             if ecf not in ecf_to_id:
                                 continue
                             status = res.get("dgii_status") or res.get("status")
-                            track_id = res.get("dgii_track_id", "")
-                            error_msg = res.get("dgii_error", "")
-                            
-                            if ecf and status:
-                                mapping = self.config.get("database.status_mapping", {})
-                                status_key = str(status).lower()
-                                if status_key not in mapping:
-                                    if status_key == "error" and error_msg:
-                                        invoice_id = ecf_to_id.get(ecf)
-                                        self.db_connector.mark_as_failed(ecf, error_msg, invoice_id)
-                                    else:
-                                        logger.info(
-                                            f"Estado no-DGII '{status}' para {ecf}; se omite actualizar procesadadgii"
-                                        )
-                                    continue
-                                local_status = str(mapping.get(status_key))
-                                if status_key == "conditional_accepted" and error_msg:
-                                    logger.warning(f"e-CF {ecf} aceptado condicional. Mensajes DGII: {error_msg}")
-                                self.db_connector.update_invoice_status(ecf, local_status, track_id)
-                            
+                            if status:
+                                self._save_dgii_status(
+                                    ecf, status, res.get("dgii_track_id", ""), dgii_reason(res), ecf_to_id.get(ecf)
+                                )
+
         except Exception as e:
             logger.error(f"Error en sincronización de estados (Fallback): {e}")
 
@@ -678,88 +596,30 @@ class ECFAgent:
             with self.db_lock:
                 with self.db_connector:
                     for idx, item in enumerate(pending):
+                        ecf_number = str(item.get("ecf_number") or item["payload"].get("ecf") or item["invoice_id"])
                         try:
-                            self.api_client.send_single(
+                            response = self.api_client.send_single(
                                 item["customer_rnc"],
                                 item["payload"],
                                 compress=True,
                                 compression_method=self.compression_method,
                             )
-
-                            consecutive_failures = 0
-                            self.db_connector.mark_as_processed(item["invoice_id"])
-                            self.retry_queue.remove(item["invoice_id"])
-                            logger.info(
-                                f"Factura {item.get('ecf_number', item['invoice_id'])} "
-                                f"(ID: {item['invoice_id']}) reenviada exitosamente y actualizada en ERP"
-                            )
-
-                        except APIError as e:
-                            response_data = getattr(e, "response", {}) or {}
-                            errors_list = (
-                                response_data.get("errors", []) if isinstance(response_data, dict) else []
-                            )
-                            ecf_number = item.get("ecf_number") or item["invoice_id"]
-                            validation_ecfs = self._handle_validation_errors(
-                                errors_list,
-                                {ecf_number: item["invoice_id"]},
-                                remove_from_retry=True,
-                            )
-                            if ecf_number in validation_ecfs:
-                                logger.warning(
-                                    f"Factura {ecf_number} marcada como no reintentable por validacion"
-                                )
-                                continue
-
-                            new_attempts = self.retry_queue.update_attempt(
-                                item["invoice_id"], str(e), max_retries=self.max_retries
-                            )
-                            if not isinstance(new_attempts, int) or new_attempts <= 0:
-                                new_attempts = item["attempts"] + 1
-                            consecutive_failures += 1
-                            logger.warning(
-                                f"Reintento fallido para {item.get('ecf_number', item['invoice_id'])} "
-                                f"(intento {new_attempts}): {e}"
-                            )
-                            if new_attempts >= self.max_retries:
-                                logger.error(
-                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Movida a dead_letter y marcada como fallida en ERP."
-                                )
-                                self.db_connector.mark_as_failed(
-                                    item.get("ecf_number") or item["invoice_id"],
-                                    str(e),
-                                    item["invoice_id"],
-                                )
-                                self.retry_queue.mark_dead_letter(item["invoice_id"], str(e))
-
-                            if consecutive_failures >= breaker_threshold:
-                                logger.warning(
-                                    f"Circuit breaker activado tras {consecutive_failures} fallos consecutivos; pausando ciclo de reintentos."
-                                )
-                                break
-
+                            outcome = classify_response(response, self._is_validation_error).get(ecf_number)
+                            if outcome and outcome.kind is not OutcomeKind.RETRY:
+                                self._save_outcome(ecf_number, item["invoice_id"], outcome)
+                                self.retry_queue.remove(item["invoice_id"])
+                                logger.info(f"Reintento de la factura {ecf_number} resuelto: {outcome.kind.value}")
+                                failure = None
+                            else:
+                                failure = outcome.reason if outcome else "El backend no devolvió el resultado de esta factura"
                         except Exception as e:
-                            new_attempts = self.retry_queue.update_attempt(
-                                item["invoice_id"], str(e), max_retries=self.max_retries
-                            )
-                            if not isinstance(new_attempts, int) or new_attempts <= 0:
-                                new_attempts = item["attempts"] + 1
-                            consecutive_failures += 1
-                            logger.warning(
-                                f"Reintento fallido para {item.get('ecf_number', item['invoice_id'])} "
-                                f"(intento {new_attempts}): {e}"
-                            )
-                            if new_attempts >= self.max_retries:
-                                logger.error(
-                                    f"Factura {item.get('ecf_number', item['invoice_id'])} superó max_retries ({self.max_retries}). Movida a dead_letter y marcada como fallida en ERP."
-                                )
-                                self.db_connector.mark_as_failed(
-                                    item.get("ecf_number") or item["invoice_id"],
-                                    str(e),
-                                    item["invoice_id"],
-                                )
-                                self.retry_queue.mark_dead_letter(item["invoice_id"], str(e))
+                            failure = str(e)
 
+                        if failure is None:
+                            consecutive_failures = 0
+                        else:
+                            consecutive_failures += 1
+                            self._register_failed_retry(item, ecf_number, failure)
                             if consecutive_failures >= breaker_threshold:
                                 logger.warning(
                                     f"Circuit breaker activado tras {consecutive_failures} fallos consecutivos; pausando ciclo de reintentos."
@@ -770,6 +630,19 @@ class ECFAgent:
                             time.sleep(pace_seconds)
         except Exception as e:
             logger.error(f"Error general en hilo de reintentos: {e}")
+
+    def _register_failed_retry(self, item: Dict[str, Any], ecf_number: str, reason: str) -> None:
+        invoice_id = item["invoice_id"]
+        attempts = self.retry_queue.update_attempt(invoice_id, reason, max_retries=self.max_retries)
+        if not isinstance(attempts, int) or attempts <= 0:
+            attempts = item["attempts"] + 1
+        logger.warning(f"Reintento fallido para {ecf_number} (intento {attempts}): {reason}")
+        if attempts >= self.max_retries:
+            logger.error(
+                f"Factura {ecf_number} superó max_retries ({self.max_retries}). Movida a dead_letter y marcada como fallida en ERP."
+            )
+            self.db_connector.mark_as_failed(ecf_number, reason, invoice_id)
+            self.retry_queue.mark_dead_letter(invoice_id, reason)
 
     def cleanup(self):
         archived = self.retry_queue.archive_stale_to_dead_letter(max_age_days=7)
@@ -972,9 +845,7 @@ class ECFAgent:
                         compression_method=self.compression_method,
                     )
                     logger.info(f"Respuesta de la API: {response}")
-                    for inv_id in invoice_ids:
-                        self.db_connector.mark_as_processed(inv_id)
-                    logger.info("Factura(s) marcada(s) como procesada(s) en BD.")
+                    self._apply_batch_response(response, invoices_to_send, invoice_ids, queue_retries=False)
                 else:
                     logger.info("[DRY-RUN] Modo simulación: no se modificó la base de datos ni se envió a la API.")
 
